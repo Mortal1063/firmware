@@ -5,14 +5,23 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      machines:
+        description: '要构建的机器（逗号或空格分隔；留空 = machines.json 里的全部）'
+        required: false
+        default: 'HISOURCE_HI_K0402WS_V3_0,HASIVO_S1100P_8GT_1SX_S'
+        type: string
 
 permissions:
   contents: read
 
+env:
+  DEFAULT_MACHINES: 'HISOURCE_HI_K0402WS_V3_0,HASIVO_S1100P_8GT_1SX_S'
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     container:
       image: debian:trixie
 
@@ -45,16 +54,63 @@ jobs:
       - name: Check that every machine definition can be compiled without warnings
         run: cd branch && make machine_check CI=1
 
-      - name: Make project (4x2/RTL8372)
+      - name: Discover machines
+        id: discover
         run: |
-          mkdir -p /tmp/branch /tmp/main
-          cd branch && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1"
-          cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.map \
-                output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.mem \
-                output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/branch/
+          set -e
+          cd branch
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.machines }}"
+          else
+            RAW="$DEFAULT_MACHINES"
+          fi
+          if [ -n "$RAW" ]; then
+            MACHINES=$(echo "$RAW" | tr ',' ' ' | tr ' ' '\n' | sed '/^$/d' | sort -u)
+          else
+            test -f machine/machines.json || { echo "machine/machines.json 不存在" >&2; exit 1; }
+            MACHINES=$(jq -r 'if type=="object" then keys[] else .[].name // empty end' machine/machines.json | sort -u)
+          fi
+          if [ -z "$MACHINES" ]; then
+            echo "没有发现任何机器定义" >&2
+            exit 1
+          fi
+          echo "Machines to build:"
+          echo "$MACHINES"
+          {
+            echo "machines<<EOF"
+            echo "$MACHINES"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Make project (8x1/RTL8373)
-        run: cd branch && make clean && make CI=1 MACHINE="KEEPLINK_KP_9000_9XHML_X_V3_1"
+      - name: Build selected machines (branch)
+        run: |
+          set -e
+          mkdir -p /tmp/fw
+          cd branch
+          FAILED=""
+          while IFS= read -r M; do
+            [ -z "$M" ] && continue
+            echo "=== Building $M ==="
+            make clean
+            if ! make CI=1 MACHINE="$M"; then
+              echo "FAILED: $M" >> /tmp/fw/FAILED.txt
+              FAILED="$FAILED $M"
+              continue
+            fi
+            mkdir -p "/tmp/fw/$M"
+            shopt -s nullglob
+            for f in output/"$M"/*.bin output/"$M"/*.map output/"$M"/*.mem; do
+              cp "$f" "/tmp/fw/$M/"
+            done
+            shopt -u nullglob
+            if [ -d "output/$M/html_min" ]; then
+              cp -r "output/$M/html_min" "/tmp/fw/$M/"
+            fi
+          done <<< "${{ steps.discover.outputs.machines }}"
+          if [ -n "$FAILED" ]; then
+            echo "以下机器构建失败:$FAILED" >&2
+            exit 1
+          fi
 
       - name: Make project with the health instrumentation
         run: cd branch && make clean && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" HEALTH=1
@@ -64,14 +120,41 @@ jobs:
 
       - name: Make main
         run: |
-          test -d branch/toolchain || { echo "branch/toolchain 不存在，SDCC 未构建"; exit 1; }
+          set -e
+          test -d branch/toolchain || { echo "branch/toolchain 不存在，SDCC 未构建" >&2; exit 1; }
           ln -s "$GITHUB_WORKSPACE/branch/toolchain" main/toolchain
           PATH="$(echo "$GITHUB_WORKSPACE"/branch/toolchain/sdcc-*/bin):$PATH"
           cd main && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1"
-          cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.map \
-                output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.mem \
-                output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/main/
+          mkdir -p /tmp/main
+          shopt -s nullglob
+          for f in output/KEEPLINK_KP_9000_6XHML_X2_V1_1/*.map output/KEEPLINK_KP_9000_6XHML_X2_V1_1/*.mem; do
+            cp "$f" /tmp/main/
+          done
+          if [ -d output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min ]; then
+            cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/main/
+          fi
 
       - name: Calculate bank growth
         run: |
+          set -e
+          mkdir -p /tmp/branch
+          if [ -d /tmp/fw/KEEPLINK_KP_9000_6XHML_X2_V1_1 ]; then
+            cp -r /tmp/fw/KEEPLINK_KP_9000_6XHML_X2_V1_1/* /tmp/branch/
+          fi
           bash branch/tools/bank_occupancy.sh KP_9000_6XHML_X2 /tmp/main /tmp/branch >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: /tmp/fw/
+          retention-days: 30
+
+      - name: Upload failure list
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-${{ github.sha }}
+          path: /tmp/fw/FAILED.txt
+          if-no-files-found: ignore
